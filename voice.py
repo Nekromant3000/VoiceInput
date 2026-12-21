@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 try:
+    import msvcrt
     import winsound
 
     import httpx
@@ -393,12 +394,62 @@ def main_loop() -> int:
 # Режим --rebind: настройка клавиш «как в Broforce»
 # ---------------------------------------------------------------------------
 
+# Клавиши, «хвост» нажатия которых критично погасить перед захватом:
+# отпускание Enter или модификатора иначе мгновенно попадёт в read_hotkey().
+_REBIND_GUARD_KEYS = ("enter", "alt", "alt gr", "ctrl", "shift")
+
+
+def _flush_console_buffer() -> None:
+    """Полностью вычитывает буфер ввода консоли (msvcrt.kbhit/getch),
+    чтобы «хвосты» нажатий и символов не провалились в следующий захват."""
+    while True:
+        try:
+            if not msvcrt.kbhit():
+                return
+            msvcrt.getch()
+        except OSError:
+            return
+
+
+def _wait_capture_idle() -> None:
+    """Гасит гонку нажатий перед КАЖДЫМ keyboard.read_hotkey():
+    ждёт, пока все опасные клавиши (Enter, Alt, Alt Gr, Ctrl, Shift)
+    будут физически отпущены, выдерживает паузу 0.25 с и очищает буфер
+    консоли. Иначе событие отпускания Enter (или хвост буфера ввода)
+    сразу провалится в следующий read_hotkey() и будет записано
+    как клавиша (классика: hotkey_clean = 'enter')."""
+    while any(_is_key_down(k) for k in _REBIND_GUARD_KEYS):
+        time.sleep(0.05)
+    time.sleep(0.25)
+    _flush_console_buffer()
+
+
+def _read_confirm_key() -> str:
+    """Ждёт одного нажатия для подтверждения/отмены прямо из буфера консоли.
+
+    Читает msvcrt.getch() БЕЗ эха: нажатие подтверждения не печатается
+    в консоль и не оставляет байтов в буфере для следующего захвата.
+    'y' — клавиша Y или Enter (безопасно: перед следующим захватом
+    _wait_capture_idle() дождётся отпускания и вычистит буфер);
+    'n' — клавиши N или Esc — переназначить заново."""
+    while True:
+        ch = msvcrt.getch()
+        if ch in (b"\x00", b"\xe0"):  # префикс спецклавиш (стрелки, F-клавиши)
+            msvcrt.getch()           # — отбрасываем второй байт
+            continue
+        if ch in (b"y", b"Y", b"\r", b"\n"):
+            return "y"
+        if ch in (b"n", b"N", b"\x1b"):
+            return "n"
+
+
 def rebind_mode() -> int:
     cfg = load_config()
     print("=" * 62)
     print(" Настройка горячих клавиш «как в Broforce»")
     print(" Для каждой команды нажми и отпусти клавишу или комбинацию")
     print(" (например, F9 или Ctrl+F9). Клавиши перехватываются на лету.")
+    print(" Подтверждение — Y или Enter; переназначить заново — N или Esc.")
     print("=" * 62)
     print(f"Текущие значения: hotkey_raw = {cfg.get('hotkey_raw')!r},"
           f" hotkey_clean = {cfg.get('hotkey_clean')!r}")
@@ -410,6 +461,11 @@ def rebind_mode() -> int:
     for field, title in steps:
         print(f"\nШаг: клавиша для {title}.")
         while True:
+            # Перед КАЖДЫМ захватом гасим гонку: ждём полного отпускания
+            # Enter/модификаторов и вычитываем буфер консоли — иначе хвост
+            # предыдущего нажатия (в т.ч. Enter подтверждения) станет
+            # «второй клавишей» следующего read_hotkey().
+            _wait_capture_idle()
             print("Нажми и отпусти нужную клавишу или комбинацию...")
             try:
                 hotkey = keyboard.read_hotkey(suppress=False)
@@ -426,8 +482,11 @@ def rebind_mode() -> int:
                       " Попробуй ещё раз.")
                 continue
             print(f"Распознано: {' + '.join(keys)}")
-            answer = input("Enter — подтвердить, любой другой ввод — нажать заново: ")
-            if answer.strip():
+            print("Y или Enter — подтвердить, N или Esc — переназначить заново: ",
+                  end="", flush=True)
+            answer = _read_confirm_key()
+            print()  # клавиша не эхоится — перевод строки рисуем сами
+            if answer == "n":
                 continue
             cfg[field] = "+".join(keys)
             break
