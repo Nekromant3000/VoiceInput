@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -50,7 +51,7 @@ DEFAULT_CONFIG = {
     "hotkey_clean": "ctrl+f9",
     "whisper_model": "large-v3-turbo",
     "language": "ru",
-    "gain": 1.6,
+    "gain": 2.5,
     "min_hold_sec": 0.35,
     "llm_base_urls": [
         "http://localhost:8080/v1",
@@ -124,7 +125,111 @@ def parse_combo(raw) -> list:
     return keys
 
 
+# ---------------------------------------------------------------------------
+# Отслеживание клавиш с учётом стороны (левый/правый Ctrl, Alt, Shift)
+# ---------------------------------------------------------------------------
+# На Windows у левого и правого Ctrl ОДИНАКОВНЫЙ аппаратный скан-код 29,
+# у левого и правого Alt — 56. Библиотека keyboard учитывает нажатые клавиши
+# по скан-кодам (_pressed_events / is_pressed), а read_hotkey() ещё и
+# срезает префиксы 'left '/'right ' из имён — сторону они различить не
+# могут: is_pressed('ctrl') срабатывает на любой Ctrl (и левый Ctrl+S /
+# Ctrl+C запускал бы запись), а записанная сторона терялась.
+# Сторона видна только в имени события низкоуровневого хука: у правых
+# клавиш Windows ставит extended-флаг и называет их 'right ctrl',
+# 'right alt', 'right shift' (левые — 'ctrl', 'alt', 'shift'). Глобальный
+# callback keyboard.hook() ведёт множество зажатых side-aware имён, и все
+# проверки комбинаций сверяют точные имена из config.json.
+
+_SIDE_KEY_VARIANTS = {
+    "ctrl": ("left ctrl", "right ctrl"),
+    "left ctrl": ("left ctrl",),
+    "right ctrl": ("right ctrl",),
+    "alt": ("left alt", "right alt"),
+    "left alt": ("left alt",),
+    "right alt": ("right alt",),
+    "alt gr": ("right alt",),      # AltGr — та же правая Alt
+    "shift": ("left shift", "right shift"),
+    "left shift": ("left shift",),
+    "right shift": ("right shift",),
+}
+
+_pressed_side_keys = set()       # зажатые клавиши, side-aware имена
+_pressed_lock = threading.Lock()
+_hook_installed = False
+
+
+def _event_key_name(event) -> str:
+    """Side-aware имя клавиши из события keyboard.hook.
+
+    Левый Ctrl (скан-код 29, без extended-флага) -> 'left ctrl'; правый
+    Ctrl (тот же скан-код 29, но с extended-флагом) -> 'right ctrl';
+    аналогично для Alt (56) и Shift (42/54). Сам extended-флаг в событие
+    не попадает, но GetKeyNameText Windows использует его и отдаёт имя
+    с 'right' для правых клавиш. AltGr (скан-код 541 / имя 'alt gr')
+    считается правой Alt."""
+    name = (event.name or "").strip().lower()
+    sc = event.scan_code
+    if name == "right ctrl":
+        return "right ctrl"
+    if name in ("right alt", "alt gr", "right menu") or sc == 541:
+        return "right alt"
+    if name == "right shift":
+        return "right shift"
+    if sc == 29:
+        return "left ctrl"
+    if sc == 56:
+        return "left alt"
+    if sc == 42:
+        return "left shift"
+    if sc == 54:
+        return "right shift"
+    if name == "ctrl":
+        return "left ctrl"
+    if name == "alt":
+        return "left alt"
+    if name == "shift":
+        return "left shift"
+    if name == "+":
+        return "plus"            # как в keyboard.get_hotkey_name()
+    return name or ("scan:%d" % sc if sc else "unknown")
+
+
+def _track_key_event(event) -> None:
+    """Глобальный callback keyboard.hook: ведёт множество зажатых клавиш.
+    Никогда не выбрасывает исключений — иначе сломается весь listener."""
+    try:
+        name = _event_key_name(event)
+        with _pressed_lock:
+            if event.event_type == "down":
+                _pressed_side_keys.add(name)
+            else:
+                _pressed_side_keys.discard(name)
+    except Exception:
+        pass
+
+
+def _ensure_key_hook() -> None:
+    """Устанавливает глобальный хук отслеживания клавиш ровно один раз."""
+    global _hook_installed
+    if _hook_installed:
+        return
+    keyboard.hook(_track_key_event)
+    _hook_installed = True
+
+
 def _is_key_down(key: str) -> bool:
+    """Зажата ли клавиша, С УЧЁТОМ СТОРОНЫ (left/right).
+
+    Если установлен хук отслеживания — сверяется side-aware состояние из
+    него: 'right ctrl' НЕ удовлетворяется левым Ctrl, а комбинация без
+    префикса стороны ('ctrl') срабатывает на любую сторону (старые
+    конфиги). Без хука — откат к keyboard.is_pressed() (сторона не
+    различается)."""
+    key = str(key).strip().lower()
+    if _hook_installed:
+        variants = _SIDE_KEY_VARIANTS.get(key, (key,))
+        with _pressed_lock:
+            return any(v in _pressed_side_keys for v in variants)
     try:
         return bool(keyboard.is_pressed(key))
     except Exception:
@@ -336,7 +441,7 @@ def run_session(cfg: dict, keys: list, mode: str) -> None:
         return
 
     print("[voice] Распознавание...")
-    audio_f32 = to_float32(audio, float(cfg.get("gain", 1.0)))
+    audio_f32 = to_float32(audio, float(cfg.get("gain", DEFAULT_CONFIG["gain"])))
     text = transcribe(audio_f32, cfg, prompt)
     if not text:
         print("[voice] Речь не распознана.")
@@ -364,6 +469,14 @@ def main_loop() -> int:
     except ValueError as exc:
         print(f"[voice] {exc}")
         print("[voice] Запусти rebind.bat, чтобы настроить клавиши заново.")
+        return 1
+
+    try:
+        # Глобальный хук: side-aware состояние зажатых клавиш (левый/правый
+        # Ctrl, Alt, Shift) — combo_pressed() сверяет точные имена из конфига.
+        _ensure_key_hook()
+    except Exception as exc:
+        print(f"[voice] Не удалось установить отслеживание клавиш: {exc}")
         return 1
 
     print("[voice] Голосовой ввод запущен (push-to-talk).")
@@ -395,7 +508,8 @@ def main_loop() -> int:
 # ---------------------------------------------------------------------------
 
 # Клавиши, «хвост» нажатия которых критично погасить перед захватом:
-# отпускание Enter или модификатора иначе мгновенно попадёт в read_hotkey().
+# отпускание Enter или модификатора иначе мгновенно попадёт в
+# _capture_combo_side_aware().
 _REBIND_GUARD_KEYS = ("enter", "alt", "alt gr", "ctrl", "shift")
 
 
@@ -412,16 +526,59 @@ def _flush_console_buffer() -> None:
 
 
 def _wait_capture_idle() -> None:
-    """Гасит гонку нажатий перед КАЖДЫМ keyboard.read_hotkey():
-    ждёт, пока все опасные клавиши (Enter, Alt, Alt Gr, Ctrl, Shift)
-    будут физически отпущены, выдерживает паузу 0.25 с и очищает буфер
+    """Гасит гонку нажатий перед КАЖДЫМ захватом (_capture_combo_side_aware):
+    ждёт, пока все опасные клавиши (Enter, Alt, Alt Gr, Ctrl, Shift — с учётом
+    сторон) будут физически отпущены, выдерживает паузу 0.25 с и очищает буфер
     консоли. Иначе событие отпускания Enter (или хвост буфера ввода)
-    сразу провалится в следующий read_hotkey() и будет записано
-    как клавиша (классика: hotkey_clean = 'enter')."""
+    сразу провалится в следующий захват и будет записано как клавиша
+    (классика: hotkey_clean = 'enter')."""
     while any(_is_key_down(k) for k in _REBIND_GUARD_KEYS):
         time.sleep(0.05)
     time.sleep(0.25)
     _flush_console_buffer()
+
+
+def _capture_combo_side_aware() -> list:
+    """Перехватывает комбинацию клавиш через низкоуровневый хук
+    (keyboard.hook), СТРОГО различая левые и правые Ctrl/Alt/Shift.
+
+    Поведение аналогично keyboard.read_hotkey(): ждёт нажатия клавиш, а на
+    ПЕРВОМ отпускании возвращает набор зажатых в этот момент клавиш. В
+    отличие от read_hotkey() не срезает префиксы 'left '/'right ' и не
+    схлопывает правый Ctrl в 'ctrl' (у обоих один скан-код 29): сторона
+    берётся из имени события хука (_event_key_name). Возвращает список
+    имён, например ['right ctrl', 'f9']."""
+    down_keys = []
+    captured = []
+    done = threading.Event()
+
+    def on_event(event):
+        if done.is_set():
+            return
+        try:
+            name = _event_key_name(event)
+            if event.event_type == "down":
+                if name not in down_keys:
+                    down_keys.append(name)
+            elif down_keys:
+                # Первое отпускание после нажатий: комбинация собрана
+                # (read_hotkey() завершается так же — на первом KEY_UP).
+                if name not in down_keys:
+                    down_keys.append(name)
+                captured.extend(down_keys)
+                done.set()
+        except Exception:
+            pass
+
+    hooked = keyboard.hook(on_event, suppress=False)
+    try:
+        done.wait()
+    finally:
+        try:
+            keyboard.unhook(hooked)
+        except Exception:
+            pass
+    return captured
 
 
 def _read_confirm_key() -> str:
@@ -445,10 +602,17 @@ def _read_confirm_key() -> str:
 
 def rebind_mode() -> int:
     cfg = load_config()
+    try:
+        _ensure_key_hook()  # side-aware отслеживание: guard-клавиши и захват
+    except Exception as exc:
+        print(f"Не удалось установить перехват клавиш: {exc}")
+        return 1
     print("=" * 62)
     print(" Настройка горячих клавиш «как в Broforce»")
     print(" Для каждой команды нажми и отпусти клавишу или комбинацию")
     print(" (например, F9 или Ctrl+F9). Клавиши перехватываются на лету.")
+    print(" Левые и правые Ctrl / Alt / Shift РАЗЛИЧАЮТСЯ:")
+    print(" правый Ctrl не конфликтует с левым Ctrl + S / Ctrl + C.")
     print(" Подтверждение — Y или Enter; переназначить заново — N или Esc.")
     print("=" * 62)
     print(f"Текущие значения: hotkey_raw = {cfg.get('hotkey_raw')!r},"
@@ -464,14 +628,15 @@ def rebind_mode() -> int:
             # Перед КАЖДЫМ захватом гасим гонку: ждём полного отпускания
             # Enter/модификаторов и вычитываем буфер консоли — иначе хвост
             # предыдущего нажатия (в т.ч. Enter подтверждения) станет
-            # «второй клавишей» следующего read_hotkey().
+            # «второй клавишей» следующего захвата.
             _wait_capture_idle()
             print("Нажми и отпусти нужную клавишу или комбинацию...")
             try:
-                hotkey = keyboard.read_hotkey(suppress=False)
+                captured = _capture_combo_side_aware()
             except Exception as exc:
                 print(f"Не удалось перехватить клавиши: {exc}")
                 return 1
+            hotkey = "+".join(captured)
             if not hotkey:
                 print("Пустой ввод — попробуй ещё раз.")
                 continue

@@ -1,9 +1,9 @@
 {
-  "hotkey_raw": "f9",
-  "hotkey_clean": "ctrl+f9",
+  "hotkey_raw": "alt gr",
+  "hotkey_clean": "ctrl",
   "whisper_model": "large-v3-turbo",
   "language": "ru",
-  "gain": 1.6,
+  "gain": 2.5,
   "min_hold_sec": 0.35,
   "llm_base_urls": [
     "http://localhost:8080/v1",
