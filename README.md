@@ -7,7 +7,9 @@ Push-to-talk диктовка в **любое** активное окно: за�
 
 1. Запусти **`voice.bat`**. При первом запуске он создаст `.venv` рядом со скриптом
    (используя системный `python` либо venv бэкенда Local-AI-Studio) и установит
-   зависимости: `faster-whisper`, `sounddevice`, `numpy`, `keyboard`, `pyperclip`, `httpx`.
+   зависимости: `faster-whisper`, `sounddevice`, `numpy`, `keyboard`, `pyperclip`,
+   `httpx`, `nvidia-cublas-cu12`, `nvidia-cudnn-cu12` (рантайм CUDA 12 для
+   `ctranslate2`, работает даже при установленной в системе CUDA 13).
 2. При первом распознавании модель скачивается из сети один раз (~1.5 ГБ).
 3. Переключись в нужное приложение, **зажми и удерживай** горячую клавишу, говори,
    отпусти — текст появится в активном поле.
@@ -84,7 +86,11 @@ Push-to-talk диктовка в **любое** активное окно: за�
 
 ## Технические детали
 
-- Whisper: CUDA `float16`, при недоступности CUDA — автоматический fallback на CPU `int8`.
+- Whisper: CUDA `float16`, при недоступности CUDA — автоматический fallback на CPU `int8`
+  (и при загрузке модели, и при сбое прямо во время транскрибации).
+- CUDA 12 runtime: DLL `cublas64_12.dll` / `cudnn64_9.dll` из пакетов
+  `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` регистрируются через
+  `os.add_dll_directory` + `PATH` в начале `voice.py`.
 - Горячие клавиши: глобальный `keyboard.hook` с side-aware именами — левые и
   правые `Ctrl`/`Alt`/`Shift` различаются, несмотря на одинаковые скан-коды (29/56).
 - Микрофон: 16 кГц, моно, `sounddevice`; усиление `gain` с клиппингом.

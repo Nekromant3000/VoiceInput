@@ -26,8 +26,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [voice] Installing dependencies: faster-whisper sounddevice numpy keyboard pyperclip httpx ...
-"%VENV_PY%" -m pip install --disable-pip-version-check --quiet faster-whisper sounddevice numpy keyboard pyperclip httpx
+echo [voice] Installing dependencies: faster-whisper sounddevice numpy keyboard pyperclip httpx nvidia-cublas-cu12 nvidia-cudnn-cu12 ...
+"%VENV_PY%" -m pip install --disable-pip-version-check --quiet faster-whisper sounddevice numpy keyboard pyperclip httpx nvidia-cublas-cu12 nvidia-cudnn-cu12
 if errorlevel 1 (
     echo [voice] ERROR: dependency installation failed
     exit /b 1

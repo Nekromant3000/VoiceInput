@@ -15,10 +15,59 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 import time
 from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# CUDA 12 runtime: cublas64_12.dll / cudnn64_9.dll
+# ---------------------------------------------------------------------------
+# ctranslate2 (faster-whisper) скомпилирован под CUDA 12. Если в системе
+# стоит только CUDA 13 (cublas64_13.dll), транскрибация падает с ошибкой
+# "Library cublas64_12.dll is not found or cannot be loaded". Пакеты
+# nvidia-cublas-cu12 и nvidia-cudnn-cu12 кладут нужные DLL в
+# .venv\Lib\site-packages\nvidia\{cublas,cudnn}\bin — регистрируем эти
+# каталоги (os.add_dll_directory + PATH) ДО импорта faster_whisper /
+# ctranslate2, чтобы Windows нашёл библиотеки CUDA 12.
+
+_CUDA12_DLL_SUBDIRS = ("nvidia/cublas/bin", "nvidia/cudnn/bin")
+
+
+def _register_cuda12_dll_dirs() -> None:
+    """Регистрирует каталоги CUDA 12 DLL из site-packages текущего интерпретатора."""
+    roots = []
+    for base in (sys.prefix, getattr(sys, "base_prefix", sys.prefix)):
+        p = Path(base) / "Lib" / "site-packages"
+        if p.is_dir():
+            roots.append(p)
+    if not roots:
+        try:
+            import site
+            roots = [Path(s) for s in site.getsitepackages() if Path(s).is_dir()]
+        except Exception:
+            roots = []
+    seen = set()
+    for root in roots:
+        for sub in _CUDA12_DLL_SUBDIRS:
+            d = root / sub
+            if not d.is_dir():
+                continue
+            key = str(d).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if hasattr(os, "add_dll_directory"):  # только Windows
+                try:
+                    os.add_dll_directory(str(d))
+                except OSError:
+                    pass
+            os.environ["PATH"] = str(d) + os.pathsep + os.environ.get("PATH", "")
+            print(f"[voice] CUDA 12 DLL dir registered: {d}")
+
+
+_register_cuda12_dll_dirs()
 
 try:
     import msvcrt
@@ -53,6 +102,8 @@ DEFAULT_CONFIG = {
     "language": "ru",
     "gain": 2.5,
     "min_hold_sec": 0.35,
+    "append_trailing_space": True,   # пробел в конце текста диктовки
+    "beam_size": 1,                  # greedy-декодирование: максимум скорости на GPU
     "llm_base_urls": [
         "http://localhost:8080/v1",
         "http://localhost:1234/v1",
@@ -302,8 +353,8 @@ def to_float32(audio: np.ndarray, gain: float) -> np.ndarray:
     return np.clip(data, -1.0, 1.0).reshape(-1)
 
 
-def get_whisper(model_name: str):
-    """Загружает faster-whisper: CUDA float16, при неудаче — CPU int8."""
+def get_whisper(model_name: str, force_cpu: bool = False):
+    """Загружает faster-whisper: CUDA float16; при любой неудаче — CPU int8."""
     global _WHISPER_MODEL
     if _WHISPER_MODEL is not None:
         return _WHISPER_MODEL
@@ -313,32 +364,55 @@ def get_whisper(model_name: str):
         print("[voice] faster-whisper не установлен."
               " Запусти voice.bat — он установит зависимости в .venv.")
         raise
-    print(f"[voice] Загружаю модель «{model_name}» (CUDA, float16)..."
-          " Первый запуск может качать модель из сети.")
-    try:
-        _WHISPER_MODEL = WhisperModel(model_name, device="cuda",
-                                      compute_type="float16")
-        print("[voice] Модель готова: CUDA float16.")
-    except Exception as exc:
-        print(f"[voice] CUDA недоступна ({exc}). Переключаюсь на CPU int8...")
-        _WHISPER_MODEL = WhisperModel(model_name, device="cpu",
-                                      compute_type="int8")
-        print("[voice] Модель готова: CPU int8 (медленнее, но работает).")
+    if not force_cpu:
+        print(f"[voice] Загружаю модель «{model_name}» (CUDA, float16)..."
+              " Первый запуск может качать модель из сети.")
+        try:
+            _WHISPER_MODEL = WhisperModel(model_name, device="cuda",
+                                          compute_type="float16")
+            print("[voice] Модель готова: CUDA float16.")
+            return _WHISPER_MODEL
+        except Exception as exc:
+            print(f"[voice] CUDA недоступна ({exc}). Переключаюсь на CPU int8...")
+    else:
+        print(f"[voice] Загружаю модель «{model_name}» (CPU, int8)...")
+    _WHISPER_MODEL = WhisperModel(model_name, device="cpu",
+                                  compute_type="int8")
+    print("[voice] Модель готова: CPU int8 (медленнее, но работает).")
     return _WHISPER_MODEL
 
 
 def transcribe(audio: np.ndarray, cfg: dict, prompt: str) -> str:
     """Распознаёт речь; vocabulary.txt уходит в initial_prompt,
-    чтобы сленг и термины распознавались корректно."""
-    model = get_whisper(str(cfg.get("whisper_model", "large-v3-turbo")))
-    segments, _info = model.transcribe(
-        audio,
-        language=str(cfg.get("language", "ru")),
-        initial_prompt=prompt or None,
-        vad_filter=True,
-    )
-    text = " ".join(segment.text.strip() for segment in segments)
-    return " ".join(text.split())
+    чтобы сленг и термины распознавались корректно.
+
+    beam_size берётся из config.json (по умолчанию 1 — greedy-декодирование:
+    на GPU это убирает лишнюю задержку без потери качества).
+
+    При сбое CUDA прямо во время транскрибации (например, cublas64_12.dll
+    не загружается или ошибка GPU) модель пересоздаётся на CPU int8 и
+    попытка повторяется — программа не падает с исключением."""
+    global _WHISPER_MODEL
+    model_name = str(cfg.get("whisper_model", "large-v3-turbo"))
+
+    def _run(model) -> str:
+        segments, _info = model.transcribe(
+            audio,
+            language=str(cfg.get("language", "ru")),
+            initial_prompt=prompt or None,
+            vad_filter=True,
+            beam_size=int(cfg.get("beam_size", DEFAULT_CONFIG["beam_size"])),
+        )
+        text = " ".join(segment.text.strip() for segment in segments)
+        return " ".join(text.split())
+
+    try:
+        return _run(get_whisper(model_name))
+    except Exception as exc:
+        print(f"[voice] Ошибка транскрибации на CUDA ({exc})."
+              " Пересоздаю модель на CPU int8 и повторяю...")
+        _WHISPER_MODEL = None
+        return _run(get_whisper(model_name, force_cpu=True))
 
 
 # ---------------------------------------------------------------------------
@@ -414,6 +488,24 @@ def clean_with_llm(text: str, cfg: dict, vocab_terms: list):
 # Вставка текста и сессия диктовки
 # ---------------------------------------------------------------------------
 
+# Символы конца предложения, после которых в текст добавляется пробел:
+# иначе при нескольких записях подряд предложения слипаются
+# ('...работает?Ого...').
+_SENTENCE_END_CHARS = ".!?…)"
+
+
+def add_trailing_space(text: str) -> str:
+    """Добавляет ОДИН пробел в конец, если текст заканчивается буквой,
+    цифрой (isalnum покрывает и кириллицу) или знаком конца предложения
+    (. ! ? … )). Управляется опцией append_trailing_space в config.json."""
+    if not text:
+        return text
+    last = text[-1]
+    if last.isalnum() or last in _SENTENCE_END_CHARS:
+        return text + " "
+    return text
+
+
 def paste_text(text: str) -> bool:
     pyperclip.copy(text)
     time.sleep(PASTE_DELAY)
@@ -422,7 +514,8 @@ def paste_text(text: str) -> bool:
 
 
 def run_session(cfg: dict, keys: list, mode: str) -> None:
-    """Одна диктовка: удержание -> запись -> распознавание -> (очистка) -> вставка."""
+    """Одна диктовка: удержание -> запись -> распознавание -> (очистка)
+    -> умный пробел -> вставка."""
     # Словарь перечитываем каждую сессию: можно править vocabulary.txt на лету.
     vocab_terms = load_vocabulary()
     prompt = ", ".join(vocab_terms)
@@ -449,6 +542,11 @@ def run_session(cfg: dict, keys: list, mode: str) -> None:
 
     if mode == "clean":
         text = clean_with_llm(text, cfg, vocab_terms) or text
+
+    # Умный пробел в конце: чтобы следующая диктовка не слиплась с этой
+    # ('...работает?' + ' Ого...' вместо '...работает?Ого...').
+    if bool(cfg.get("append_trailing_space", DEFAULT_CONFIG["append_trailing_space"])):
+        text = add_trailing_space(text)
 
     wait_keys_released(keys)
     winsound.Beep(900, 60)  # готовность вставки

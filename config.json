@@ -1,10 +1,12 @@
 {
-  "hotkey_raw": "alt gr",
-  "hotkey_clean": "ctrl",
+  "hotkey_raw": "right alt",
+  "hotkey_clean": "right ctrl",
   "whisper_model": "large-v3-turbo",
   "language": "ru",
   "gain": 2.5,
   "min_hold_sec": 0.35,
+  "append_trailing_space": true,
+  "beam_size": 1,
   "llm_base_urls": [
     "http://localhost:8080/v1",
     "http://localhost:1234/v1",
