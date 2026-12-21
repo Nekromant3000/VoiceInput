@@ -1,0 +1,13 @@
+{
+  "hotkey_raw": "f9",
+  "hotkey_clean": "ctrl+f9",
+  "whisper_model": "large-v3-turbo",
+  "language": "ru",
+  "gain": 1.6,
+  "min_hold_sec": 0.35,
+  "llm_base_urls": [
+    "http://localhost:8080/v1",
+    "http://localhost:1234/v1",
+    "http://localhost:47831/v1"
+  ]
+}
